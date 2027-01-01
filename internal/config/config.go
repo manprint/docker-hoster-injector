@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -372,8 +374,12 @@ func (e environ) logLevel() (slog.Level, error) {
 func (e environ) listenAddr(key string) (string, error) {
 	raw := e.textOr(key, DefaultWebAddr)
 	// Accept ":8080", "0.0.0.0:8080", "127.0.0.1:8080" and "[::1]:8080".
-	if !strings.Contains(raw, ":") {
-		return DefaultWebAddr, &FieldError{key, raw, "missing port, expected host:port such as \":8080\""}
+	_, port, err := net.SplitHostPort(raw)
+	if err != nil {
+		return DefaultWebAddr, &FieldError{key, raw, "expected host:port such as \":8080\""}
+	}
+	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+		return DefaultWebAddr, &FieldError{key, raw, "the port must be a number between 0 and 65535"}
 	}
 	return raw, nil
 }

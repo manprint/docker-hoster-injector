@@ -10,7 +10,9 @@ package apply
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -39,6 +41,10 @@ type Applier struct {
 	// onChange, when set, receives the latest result. It is how the web UI
 	// learns about a new state without ever writing back into this package.
 	onChange func(reconcile.Result)
+
+	// loggedConflicts identifies the conflicts already reported. Only the apply
+	// goroutine touches it.
+	loggedConflicts string
 
 	// mu guards the fields below, which the metrics endpoint reads while the
 	// apply loop writes them.
@@ -106,22 +112,27 @@ func (a *Applier) runImmediate(ctx context.Context, triggers <-chan watcher.Trig
 	}
 }
 
+// maxDebounces bounds how long a write can be postponed by triggers that keep
+// arriving, as a multiple of the debounce delay. Without a bound a container in
+// a restart loop would reset the timer forever and nothing would be written.
+const maxDebounces = 8
+
 // runDebounced collapses a burst of triggers into a single write.
 //
 // The timer restarts on every trigger, so the write happens once the burst has
 // actually finished rather than a fixed window after the first event. That
 // matters for "docker compose up", which emits a dozen events over a second or
 // two: a fixed window would write repeatedly, a resetting timer writes once.
+// The restarts are bounded, see maxDebounces.
 func (a *Applier) runDebounced(ctx context.Context, triggers <-chan watcher.Trigger) {
 	timer := time.NewTimer(a.debounce)
-	if !timer.Stop() {
-		<-timer.C
-	}
+	timer.Stop()
 	defer timer.Stop()
 
 	var (
-		pending bool
-		last    watcher.Trigger
+		pending  bool
+		last     watcher.Trigger
+		deadline time.Time // the latest time the pending write may happen
 	)
 
 	for {
@@ -138,9 +149,12 @@ func (a *Applier) runDebounced(ctx context.Context, triggers <-chan watcher.Trig
 				}
 				return
 			}
+			if !pending {
+				pending = true
+				deadline = time.Now().Add(maxDebounces * a.debounce)
+			}
 			last = trigger
-			pending = true
-			resetTimer(timer, a.debounce)
+			timer.Reset(min(a.debounce, max(0, time.Until(deadline))))
 
 		case <-timer.C:
 			if pending {
@@ -151,33 +165,20 @@ func (a *Applier) runDebounced(ctx context.Context, triggers <-chan watcher.Trig
 	}
 }
 
-// resetTimer restarts a timer that may or may not have already fired.
-func resetTimer(t *time.Timer, d time.Duration) {
-	if !t.Stop() {
-		select {
-		case <-t.C:
-		default:
-		}
-	}
-	t.Reset(d)
-}
-
 // applyOnce performs a single reconcile-and-write.
 func (a *Applier) applyOnce(ctx context.Context, trigger watcher.Trigger) {
 	containers, err := a.api.ListRunning(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return // the agent is stopping, and that cancelled the call
+		}
 		a.fail("list the running containers", err)
 		return
 	}
 
 	result := a.reconciler.Reconcile(containers)
 
-	for _, c := range result.Conflicts {
-		a.log.Warn("two containers want the same name",
-			"name", c.Name,
-			"winner", c.Winner.Owner,
-			"losers", len(c.Losers))
-	}
+	a.logConflicts(result)
 	for _, s := range result.Skipped {
 		a.log.Debug("container not published",
 			"container", s.ContainerName,
@@ -215,6 +216,26 @@ func (a *Applier) applyOnce(ctx context.Context, trigger watcher.Trigger) {
 	}
 
 	a.notify(result)
+}
+
+// logConflicts reports the contested names when they change. A conflict lasts as
+// long as the containers do, and is found again at every resync: the replicas of
+// one scaled Compose service, for instance, always share its alias.
+func (a *Applier) logConflicts(result reconcile.Result) {
+	var id strings.Builder
+	for _, c := range result.Conflicts {
+		fmt.Fprintf(&id, "%s %s %d\n", c.Name, c.Winner.Owner, len(c.Losers))
+	}
+	if id.String() == a.loggedConflicts {
+		return
+	}
+	a.loggedConflicts = id.String()
+	for _, c := range result.Conflicts {
+		a.log.Warn("two containers want the same name",
+			"name", c.Name,
+			"winner", c.Winner.Owner,
+			"losers", len(c.Losers))
+	}
 }
 
 // notify hands the result to the observer, if any.

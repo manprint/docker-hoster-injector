@@ -693,3 +693,24 @@ func TestListenReportsATakenPortImmediately(t *testing.T) {
 		t.Error("binding an address that is taken did not fail")
 	}
 }
+
+// Every message is a complete state, so a client that falls behind needs the
+// newest one. Dropping it in favour of what is queued would leave the page
+// showing the past until something else changes.
+func TestSlowClientStillGetsTheLatestSnapshot(t *testing.T) {
+	t.Parallel()
+
+	h := newHub()
+	updates, unsubscribe := h.subscribe()
+	defer unsubscribe()
+	for i := 1; i <= 20; i++ {
+		h.publish(Snapshot{Summary: Summary{Records: i}})
+	}
+	last := 0
+	for len(updates) > 0 {
+		last = (<-updates).Summary.Records
+	}
+	if last != 20 {
+		t.Errorf("the last snapshot delivered is %d, want 20", last)
+	}
+}

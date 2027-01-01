@@ -257,8 +257,11 @@ function connect() {
 
   source.onopen = () => setState('live', 'live');
   source.onerror = () => {
-    // EventSource reconnects on its own; only report it.
     setState('waiting', 'reconnecting…');
+    // EventSource reconnects on its own after a dropped connection, but gives
+    // up for good on an HTTP error, such as the 502 of a reverse proxy while
+    // the agent restarts.
+    if (source.readyState === EventSource.CLOSED) setTimeout(connect, POLL_MS);
   };
 }
 

@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/netip"
 	"sort"
-
 	"strings"
 
 	"github.com/manprint/docker-hoster-injector/internal/config"
@@ -208,11 +207,12 @@ func (r *Reconciler) Reconcile(containers []dockerclient.Container) Result {
 		byContainer[c.ID] = names
 		byAddress[c.ID] = addresses
 		for _, n := range names {
-			// Created is the collision priority, so the container that
-			// existed first keeps a contested name.
+			// Created is the collision priority, so among equal claims the
+			// container that existed first keeps a contested name.
 			claims = append(claims, naming.Claim{
 				Name:     cfgFQDN(r.cfg.DNSSuffix, n),
 				Owner:    c.ID,
+				Own:      n == strings.ToLower(c.Name),
 				Priority: c.Created.Unix(),
 			})
 		}

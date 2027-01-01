@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -32,6 +33,15 @@ const TempPrefix = ".hosts-docker-hoster-injector-"
 // removed. A younger one may belong to a second agent that is writing right
 // now.
 const staleTempAge = time.Minute
+
+// errFileChanged reports that the file was modified between being read and being
+// locked for writing.
+var errFileChanged = errors.New("the hosts file changed while it was being updated")
+
+// maxWriteRetries bounds how often Apply starts over because of errFileChanged.
+// Every retry means that another writer got its change in, so it is only reached
+// when something rewrites the file without pause.
+const maxWriteRetries = 50
 
 // ErrNotManaged is returned when the file is not under this agent's control.
 var ErrNotManaged = errors.New("hosts file does not contain a managed block")
@@ -122,6 +132,13 @@ func (w *Writer) adoptLocked() error {
 	data, err := os.ReadFile(w.path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
+		// A symlink that leads nowhere is not a missing file. Typically it is an
+		// absolute link seen through a directory mount: the host's file exists,
+		// this process just cannot see it, and writing here would replace it.
+		if target, lerr := os.Readlink(w.path); lerr == nil {
+			return fmt.Errorf("%s is a symlink to %s, which is not reachable from here: "+
+				"mount the file it points to, with HOSTS_MOUNT_MODE=file", w.path, target)
+		}
 		// Nothing to adopt. An empty baseline is still valid: the first
 		// write creates the file with just the managed block.
 		w.lastGood = nil
@@ -147,6 +164,16 @@ func (w *Writer) Apply(entries []Entry) (changed bool, err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	for range maxWriteRetries {
+		changed, err = w.applyLocked(entries)
+		if !errors.Is(err, errFileChanged) {
+			break
+		}
+	}
+	return changed, err
+}
+
+func (w *Writer) applyLocked(entries []Entry) (changed bool, err error) {
 	// Re-read under the lock. Between reconciles the operator, NetworkManager
 	// or systemd may have edited the file, and overwriting their change from
 	// a stale in-memory copy is exactly the bug this avoids.
@@ -186,7 +213,7 @@ func (w *Writer) Apply(entries []Entry) (changed bool, err error) {
 	}
 
 	next := Render(f, entries)
-	if err := w.writeLocked(next); err != nil {
+	if err := w.writeLocked(next, current); err != nil {
 		return false, err
 	}
 
@@ -202,12 +229,15 @@ func (w *Writer) Apply(entries []Entry) (changed bool, err error) {
 // Both strategies end with the file fsynced before Apply reports success, so a
 // reported success survives a power cut. See writeInPlace for what a crash can
 // leave behind in "file" mode and why.
-func (w *Writer) writeLocked(data []byte) error {
+//
+// expected is the content data was computed from, or nil to overwrite whatever
+// is there.
+func (w *Writer) writeLocked(data, expected []byte) error {
 	switch w.mode {
 	case config.MountModeDir:
 		return w.writeAtomic(data)
 	case config.MountModeFile:
-		return w.writeInPlace(data)
+		return w.writeInPlace(data, expected)
 	default:
 		return fmt.Errorf("unknown mount mode %q", w.mode)
 	}
@@ -307,8 +337,9 @@ func (w *Writer) writeAtomic(data []byte) error {
 //
 // The flock is what makes this safe against a second instance of the agent;
 // the single write is what keeps the visible window of incoherence down to
-// one syscall.
-func (w *Writer) writeInPlace(data []byte) (err error) {
+// one syscall. It returns errFileChanged, without writing, when the file no
+// longer holds the expected content once the lock is taken.
+func (w *Writer) writeInPlace(data, expected []byte) (err error) {
 	f, err := os.OpenFile(w.path, os.O_RDWR|os.O_CREATE, DefaultPerm)
 	if err != nil {
 		return fmt.Errorf("open the hosts file for writing: %w", err)
@@ -327,13 +358,16 @@ func (w *Writer) writeInPlace(data []byte) (err error) {
 		return fmt.Errorf("lock %s: %w", w.path, err)
 	}
 
-	info, err := f.Stat()
+	old, err := io.ReadAll(f)
 	if err != nil {
-		return fmt.Errorf("stat the hosts file: %w", err)
+		return fmt.Errorf("read the hosts file: %w", err)
+	}
+	if expected != nil && !bytes.Equal(old, expected) {
+		return errFileChanged
 	}
 
-	// When the new content is shorter, the file is cut to its final length
-	// first and the content is written over it afterwards.
+	// When the new content is shorter, the file is cut first and the content is
+	// written over it afterwards.
 	//
 	// The order matters for what a crash can leave behind. Cutting afterwards
 	// would leave, for the instant between the two calls, the new content
@@ -342,19 +376,31 @@ func (w *Writer) writeInPlace(data []byte) (err error) {
 	// that would then be kept for good. Cutting first leaves only a prefix of
 	// the old file: the operator's lines are untouched and the block is
 	// missing its end marker, which is exactly the damage recovery recognises
-	// and rebuilds. A longer or equal content needs no cut at all.
-	if int64(len(data)) < info.Size() {
-		if err := f.Truncate(int64(len(data))); err != nil {
+	// and rebuilds. The cut falls between two lines, because half a record would
+	// not be recognised as ours. A longer or equal content needs no cut at all.
+	if len(data) < len(old) {
+		if err := f.Truncate(int64(shrinkTo(old, len(data)))); err != nil {
 			return fmt.Errorf("truncate the hosts file: %w", err)
 		}
 	}
 	if _, err := f.WriteAt(data, 0); err != nil {
+		// Most likely the disk is full. The blocks of the old content are still
+		// allocated, so it can be put back instead of leaving half a file.
+		if _, rerr := f.WriteAt(old, 0); rerr == nil {
+			_ = f.Truncate(int64(len(old)))
+		}
 		return fmt.Errorf("write the hosts file: %w", err)
 	}
 	if err := f.Sync(); err != nil {
 		return fmt.Errorf("sync the hosts file: %w", err)
 	}
 	return nil
+}
+
+// shrinkTo returns the longest length, up to n, at which old can be cut without
+// splitting a line.
+func shrinkTo(old []byte, n int) int {
+	return bytes.LastIndexByte(old[:n], '\n') + 1
 }
 
 // Clear removes the managed block and leaves everything else as it was.
@@ -374,7 +420,12 @@ func (w *Writer) CleanStale() (removed int, err error) {
 	if w.mode != config.MountModeDir {
 		return 0, nil
 	}
-	dir := filepath.Dir(w.path)
+	// Next to the real file, which is where writeAtomic creates them.
+	target := w.path
+	if resolved, err := filepath.EvalSymlinks(w.path); err == nil {
+		target = resolved
+	}
+	dir := filepath.Dir(target)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -463,7 +514,7 @@ func (w *Writer) Repair() (repaired bool, err error) {
 		}
 	}
 
-	if err := w.writeLocked(w.lastGood); err != nil {
+	if err := w.writeLocked(w.lastGood, nil); err != nil {
 		return false, fmt.Errorf("restore %s: %w", w.path, err)
 	}
 	w.lastApplied = bytes.Clone(w.lastGood)

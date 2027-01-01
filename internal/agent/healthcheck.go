@@ -32,7 +32,10 @@ func HealthCheck(ctx context.Context, cfg config.Config) error {
 	if err != nil {
 		return fmt.Errorf("build the request: %w", err)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	// No proxy: Docker can inject HTTP_PROXY into every container, and a proxy
+	// cannot reach this agent's own address.
+	probe := http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	resp, err := probe.Do(req)
 	if err != nil {
 		return fmt.Errorf("ask the agent: %w", err)
 	}

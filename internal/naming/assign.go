@@ -12,6 +12,10 @@ type Claim struct {
 	// Owner identifies the container, normally its ID. It is used to make
 	// collision handling deterministic.
 	Owner string
+	// Own marks a container's claim on its own name, as Docker knows it, rather
+	// than on an alias or a rewritten form. It beats any claim that is not, so
+	// that every container stays reachable under its own name.
+	Own bool
 	// Priority orders competing claims. Lower wins. A container that was
 	// created earlier should keep a name it already had, so the reconciler
 	// sets Priority from the creation timestamp.
@@ -38,11 +42,13 @@ type Assignment struct {
 //
 // Ordering rules, in order of importance:
 //
-//  1. lowest Priority wins, so the longest-lived container keeps the name;
-//  2. then the lexicographically smallest Owner ID, so two containers created
+//  1. a container's own name beats an alias or a sanitised form;
+//  2. then the lowest Priority wins, so the longest-lived container keeps the
+//     name;
+//  3. then the lexicographically smallest Owner ID, so two containers created
 //     in the same second still resolve the same way on every host and every
 //     restart;
-//  3. names are processed in sorted order so the log is reproducible.
+//  4. names are processed in sorted order so the log is reproducible.
 //
 // Empty names and claims without an owner are ignored.
 func Assign(claims []Claim) Assignment {
@@ -64,6 +70,9 @@ func Assign(claims []Claim) Assignment {
 	for _, name := range names {
 		group := byName[name]
 		sort.SliceStable(group, func(i, j int) bool {
+			if group[i].Own != group[j].Own {
+				return group[i].Own
+			}
 			if group[i].Priority != group[j].Priority {
 				return group[i].Priority < group[j].Priority
 			}

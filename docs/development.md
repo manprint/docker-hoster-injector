@@ -17,8 +17,9 @@ make smoke         # avvia il vero docker-compose.yml e verifica un nome (docker
 Il set di linter è in `.golangci.yml` (staticcheck, errcheck, govet, revive,
 gosec). Le direttive `//nolint` portano sempre la motivazione.
 
-Toolchain: il progetto dichiara `go 1.25` come minimo ed è sviluppato e testato con
-**Go 1.27** (riga `toolchain` di `go.mod`, immagine `golang:1.27-alpine`).
+Toolchain: il progetto dichiara `go 1.26` come minimo ed è sviluppato e testato con
+**Go 1.27.5** (riga `toolchain` di `go.mod`, letta anche dalla CI; immagine
+`golang:1.27.5-alpine`).
 
 ## Test
 
@@ -117,7 +118,7 @@ $ go test -tags=integration -v -run TestCrashDuringWrites ./test/integration/
 
 `.github/workflows/ci.yml` esegue:
 
-- **lint** — gofmt, `go vet`, golangci-lint (versione fissata), test con race
+- **lint** — gofmt, `go vet`, golangci-lint (versione fissata), govulncheck, test con race
   detector, copertura, build e verifica che il binario sia statico;
 - **integration** — la suite completa come root (`make test-integration
   SUDO="sudo -E"`) contro il Docker del runner. Più versioni del motore non sono

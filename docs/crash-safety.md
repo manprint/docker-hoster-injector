@@ -15,9 +15,9 @@ environment:
 ```
 
 Il contenuto nuovo viene scritto con **una singola `write(2)`** sopra il
-vecchio e poi ritagliato. `rename(2)` non è utilizzabile: su un bind mount
-restituisce `EBUSY`. Non si tronca mai prima di scrivere, quindi la finestra
-di incoerenza è di microsecondi e non può mai lasciare un file vuoto.
+vecchio, accorciando prima il file se il nuovo è più corto (vedi la garanzia 2).
+`rename(2)` non è utilizzabile: su un bind mount restituisce `EBUSY`. La finestra
+di incoerenza è di microsecondi.
 
 **Opzione B — mount della directory (atomico, usata dal `docker-compose.yml`)**
 
@@ -51,15 +51,20 @@ scrittura innocua anche sotto crash.
    perdere al massimo i record dei container, mai le entry dell'utente.
 2. **L'ordine di scrittura è scelto per il crash.** Il contenuto è sempre scritto
    in un'unica `write(2)` sopra il vecchio. Se il nuovo è più corto, il file è
-   accorciato **prima**: un crash lascia al più un blocco senza marcatore finale,
+   accorciato **prima**, e sempre tra una riga e l'altra: un crash lascia al più un blocco senza marcatore finale,
    che il recovery riconosce e ricostruisce. Accorciare dopo lascerebbe righe
    complete del vecchio contenuto dopo `END`, indistinguibili da quelle
-   dell'utente e quindi conservate per sempre.
+   dell'utente e quindi conservate per sempre. Se la scrittura fallisce (disco
+   pieno) viene rimesso il contenuto precedente. Un limite: righe che l'utente ha
+   aggiunto *dopo* il blocco vengono spostate prima del blocco alla scrittura
+   successiva, e un crash in quell'istante, in modalità `file`, può perderle.
 3. **Il file viene `fsync`-ato prima di riportare successo**, e in modalità
    `dir` anche la directory, così il `rename` è durevole.
 4. **Ogni scrittura è idempotente**: se il blocco non cambia, il file non viene
    toccato e il suo `mtime` non cambia. Uno stato stazionario non costa I/O.
-5. **`flock` consultivo** serializza più istanze dell'agente sullo stesso file.
+5. **`flock` consultivo** serializza più istanze dell'agente sullo stesso file, in
+   modalità `file`. Il contenuto è ricontrollato dopo aver preso il lock: se nel
+   frattempo è cambiato, il calcolo riparte da quello nuovo.
 6. **Le entry dell'utente sono preservate byte per byte**, incluse le righe
    malformate, le righe vuote finali, il CRLF, i byte non UTF-8 e le righe lunghe
    quanto si vuole (nessun limite). Aggiungere il blocco e poi toglierlo è un
@@ -67,7 +72,9 @@ scrittura innocua anche sotto crash.
    ammessa è un `\n` finale, se il file non lo aveva.
 7. **Permessi, proprietario e symlink del file sono preservati** nella modalità
    `dir`. Un `/etc/hosts` che è un link simbolico resta un link e si scrive il
-   suo bersaglio.
+   suo bersaglio. Se il bersaglio non è visibile dal container (un link assoluto
+   visto attraverso il mount di `/etc`, come su NixOS) l'agente rifiuta di partire
+   invece di sostituire il link.
 8. **Nessun file temporaneo resta in giro**: quelli lasciati da un processo
    ucciso a metà (`.hosts-docker-hoster-injector-*`, più vecchi di un minuto)
    sono rimossi al successivo avvio.

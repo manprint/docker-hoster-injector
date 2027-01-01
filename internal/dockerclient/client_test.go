@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -295,7 +296,7 @@ func TestEventsReportsTheEndOfTheStream(t *testing.T) {
 		select {
 		case ev, ok := <-events:
 			if !ok {
-				if len(got) != 1 || got[0].Action != "start" || got[0].ContainerName != "web" {
+				if len(got) != 1 || got[0].Action != "start" || got[0].Name != "web" {
 					t.Fatalf("events = %+v, want the single start event for web", got)
 				}
 				return
@@ -438,5 +439,101 @@ func TestInfoEnforcesTheAPIFloor(t *testing.T) {
 				t.Errorf("APIVersion = %q, want %q", info.APIVersion, tc.api)
 			}
 		})
+	}
+}
+
+// Attaching a container to a network is a network event, so the stream has to
+// ask for both classes.
+func TestEventsAsksForContainerAndNetworkEvents(t *testing.T) {
+	t.Parallel()
+
+	filters := make(chan string, 1)
+	c := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		filters <- r.URL.Query().Get("filters")
+		w.WriteHeader(http.StatusOK)
+	}))
+	if _, _, err := c.Events(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	got := <-filters
+	for _, want := range []string{`"container"`, `"network"`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("filters = %s, want %s in it", got, want)
+		}
+	}
+}
+
+// A list whose inspections were cut short has no aliases. Returning it as a
+// success would remove the aliases from the hosts file until the next resync.
+func TestListRunningFailsWhenTheInspectionsAreCutShort(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/containers/json") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"Id":"abc","Names":["/web"],"State":"running"}]`))
+			return
+		}
+		cancel()
+		<-r.Context().Done()
+	}))
+	if got, err := c.ListRunning(ctx); err == nil {
+		t.Errorf("ListRunning = %+v with no error, want the cancellation", got)
+	}
+}
+
+// A container that stops between the list and its inspection is gone: it must
+// not be published, and it is not worth a warning.
+func TestListRunningDropsAContainerThatVanished(t *testing.T) {
+	t.Parallel()
+
+	c := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/containers/json"):
+			_, _ = w.Write([]byte(`[{"Id":"abc","Names":["/web"],"State":"running"},{"Id":"gone","Names":["/gone"],"State":"running"}]`))
+		case strings.HasSuffix(r.URL.Path, "/abc/json"):
+			_, _ = w.Write([]byte(`{"Id":"abc"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"No such container: gone"}`))
+		}
+	}))
+	got, err := c.ListRunning(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Name != "web" {
+		t.Errorf("containers = %+v, want only web", got)
+	}
+}
+
+// One failed inspection must not take a name out of the hosts file.
+func TestAliasesSurviveAFailedInspection(t *testing.T) {
+	t.Parallel()
+
+	var inspections atomic.Int32
+	c := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/containers/json") {
+			_, _ = w.Write([]byte(`[{"Id":"abc","Names":["/web"],"State":"running","NetworkSettings":{"Networks":{"front":{}}}}]`))
+			return
+		}
+		if inspections.Add(1) > 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte(`{"Id":"abc","NetworkSettings":{"Networks":{"front":{"Aliases":["svc"]}}}}`))
+	}))
+	for i := range 3 {
+		got, err := c.ListRunning(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a := got[0].Networks[0].Aliases; len(a) != 1 || a[0] != "svc" {
+			t.Errorf("read %d: aliases = %v, want [svc]", i, a)
+		}
 	}
 }

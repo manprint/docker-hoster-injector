@@ -195,7 +195,8 @@ test('every link the page offers answers', async ({ page }) => {
   for (const r of snap.records) {
     // The names of this suite resolve through a private hosts file, which the
     // host's resolver does not read. Container addresses are reachable.
-    if (r.side !== 'container') continue;
+    // Other containers of the machine may expose ports nothing listens on.
+    if (r.side !== 'container' || !r.container.startsWith(PREFIX)) continue;
     for (const l of r.links) if (l.url && l.url.startsWith('http://')) urls.add(l.url);
   }
   expect(urls.size).toBeGreaterThan(4);

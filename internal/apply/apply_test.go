@@ -1,8 +1,10 @@
 package apply
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -451,4 +453,78 @@ func mustConfig(t *testing.T) config.Config {
 
 func contains(haystack, needle string) bool {
 	return strings.Contains(haystack, needle)
+}
+
+// A host where something keeps producing events (a container in a restart loop)
+// must still get its writes: the debounce may delay one, never postpone it for
+// as long as the events last.
+func TestDebounceIsNotStarvedByConstantTriggers(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, 50*time.Millisecond)
+	h.api.set([]dockerclient.Container{h.container("web", "172.17.0.2", 0)})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	triggers := make(chan watcher.Trigger)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.applier.Run(ctx, triggers)
+	}()
+	defer func() { cancel(); <-done }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		triggers <- watcher.TriggerEvent
+		if strings.Contains(h.hosts(), "web.docker.local") {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("nothing was written while triggers kept arriving")
+}
+
+// The same conflict is found again at every resync. It is news once.
+func TestConflictsAreLoggedOnlyWhenTheyChange(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, 0)
+	var buf bytes.Buffer
+	h.applier.log = slog.New(slog.NewTextHandler(&buf, nil))
+
+	a, b := h.container("a", "172.17.0.2", 0), h.container("b", "172.17.0.3", 0)
+	a.Networks[0].Aliases = []string{"shared"}
+	b.Networks[0].Aliases = []string{"shared"}
+	h.api.set([]dockerclient.Container{a, b})
+
+	count := func() int { return strings.Count(buf.String(), "want the same name") }
+	for range 3 {
+		h.applier.applyOnce(context.Background(), watcher.TriggerResync)
+	}
+	if got := count(); got != 1 {
+		t.Errorf("the conflict was logged %d times over 3 resyncs, want 1", got)
+	}
+
+	// Gone and back again is a new fact.
+	h.api.set([]dockerclient.Container{a})
+	h.applier.applyOnce(context.Background(), watcher.TriggerResync)
+	h.api.set([]dockerclient.Container{a, b})
+	h.applier.applyOnce(context.Background(), watcher.TriggerResync)
+	if got := count(); got != 2 {
+		t.Errorf("the conflict was logged %d times after it came back, want 2", got)
+	}
+}
+
+// Stopping cancels whatever call is in flight. That is not a failure.
+func TestShutdownIsNotReportedAsAnError(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, 0)
+	h.api.setErr(context.Canceled)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	h.applier.applyOnce(ctx, watcher.TriggerEvent)
+	if _, _, err := h.applier.Stats(); err != nil {
+		t.Errorf("lastErr = %v after a requested stop, want nil", err)
+	}
 }

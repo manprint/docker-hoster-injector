@@ -6,11 +6,10 @@
 # distribution; everything else is static.
 # BUILDPLATFORM: the compiler always runs natively and cross-compiles, so a
 # multi-architecture build does not run Go under emulation.
-FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS build
 
-# git is only required when the build resolves VCS information for the
-# version stamp, and it is removed from the final image anyway.
-RUN apk add --no-cache git ca-certificates
+# Only for the CA bundle copied into the final image.
+RUN apk add --no-cache ca-certificates
 
 WORKDIR /src
 
@@ -41,9 +40,8 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 # container logs only, never through an interactive shell.
 FROM scratch
 
-# Root certificates are copied in even though the agent does not make TLS
-# requests today: the Docker client may be pointed at a TLS endpoint via
-# DOCKER_HOST, and a missing CA bundle would be a baffling failure.
+# Root certificates, for a Docker daemon reached over TLS (DOCKER_HOST with
+# DOCKER_CERT_PATH).
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
 COPY --from=build /out/docker-hoster-injector /docker-hoster-injector

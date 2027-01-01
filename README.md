@@ -77,7 +77,8 @@ Dettagli in [docs/crash-safety.md](docs/crash-safety.md).
 
 ## Come funziona
 
-1. Ascolta gli eventi del Docker Engine (`start`, `stop`, `die`, `destroy`, …).
+1. Ascolta gli eventi del Docker Engine (`start`, `stop`, `die`, `destroy`, …, e
+   `docker network connect`/`disconnect`).
 2. Ogni `RESYNC_INTERVAL` rilegge tutto lo stato, per riparare eventi persi.
 3. Riscrive il blocco in `/etc/hosts` solo quando il contenuto cambia.
 
@@ -121,6 +122,7 @@ Tutte le variabili sono opzionali.
 | `WEB_ADDR` | `:8080` | Indirizzo di ascolto dentro il container |
 | `WEB_EVENTS` | `true` | Aggiornamento via SSE (`false`: polling) |
 | `DOCKER_HOST` | — | Passato al client Docker (rootless) |
+| `DOCKER_CERT_PATH`, `DOCKER_TLS_VERIFY` | — | Certificati per un daemon raggiunto via TLS, come per il client `docker` |
 
 Una configurazione non valida impedisce l'avvio e riporta **tutti** i campi
 errati insieme.

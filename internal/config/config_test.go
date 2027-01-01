@@ -499,3 +499,20 @@ func TestErrorsAreJoinedNotWrapped(t *testing.T) {
 		t.Fatal("expected the joined error to be reachable via errors.As")
 	}
 }
+
+// A listen address that net.Listen can never bind must be refused at startup:
+// the web UI is optional, so later it would only cost a warning in the log.
+func TestWebAddrIsValidated(t *testing.T) {
+	t.Parallel()
+
+	for _, v := range []string{":8080", "127.0.0.1:0", "[::1]:8080", "localhost:80"} {
+		if _, err := LoadFrom(env(map[string]string{"WEB_ADDR": v})); err != nil {
+			t.Errorf("WEB_ADDR=%q: unexpected error: %v", v, err)
+		}
+	}
+	for _, v := range []string{"8080", "::1", ":", "host:", ":99999", ":-1", ":web", "::1:8080"} {
+		if _, err := LoadFrom(env(map[string]string{"WEB_ADDR": v})); err == nil {
+			t.Errorf("WEB_ADDR=%q: accepted, want an error", v)
+		}
+	}
+}

@@ -206,20 +206,29 @@ func (w *Watcher) consume(
 // containers are running, but they reach this loop when the daemon applies the
 // type filter loosely, so they are ignored explicitly rather than assumed away.
 func (w *Watcher) onEvent(ctx context.Context, ev dockerclient.Event, out chan<- Trigger) {
-	if ev.Type != "container" {
-		return
+	relevant := false
+	switch ev.Type {
+	case "container":
+		switch ev.Action {
+		case "create", "start", "die", "kill", "stop", "destroy", "remove",
+			"rename", "pause", "unpause", "restart", "oom":
+			relevant = true
+		}
+	case "network":
+		// Attaching a running container to a network changes its addresses and
+		// aliases. Docker reports it on the network, not on the container.
+		relevant = ev.Action == "connect" || ev.Action == "disconnect"
 	}
 
-	switch ev.Action {
-	case "create", "start", "die", "kill", "stop", "destroy", "remove",
-		"rename", "pause", "unpause", "restart", "connect", "disconnect",
-		"health_status", "oom", "exec_create":
-		w.logDebug("reconcile triggered by a container event",
+	if relevant {
+		w.logDebug("reconcile triggered by a Docker event",
+			"type", ev.Type,
 			"action", ev.Action,
-			"container", ev.ContainerName)
+			"name", ev.Name)
 		w.emit(ctx, out, TriggerEvent)
-	default:
+	} else {
 		w.logDebug("ignoring an event with no effect on the hosts file",
+			"type", ev.Type,
 			"action", ev.Action)
 	}
 }

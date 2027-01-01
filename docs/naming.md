@@ -57,7 +57,10 @@ Ciò che garantisce il progetto è la proprietà che conta davvero:
 
 - ogni container pubblica **sempre il proprio nome grezzo**, che Docker
   garantisce unico, quindi nessun container resta irraggiungibile;
-- ogni nome conteso viene assegnato in modo **deterministico** (priorità alla
+- un nome conteso va prima di tutto al container che **si chiama così**: un alias
+  di rete o una forma sanitizzata di un altro container, anche più vecchio, non
+  può portarglielo via;
+- a parità, il nome viene assegnato in modo **deterministico** (priorità alla
   creazione più antica, poi ID minimo), quindi il file non "sbatte" tra un
   riavvio e l'altro;
 - i nomi riservati (`localhost`, `broadcasthost`, `ip6-*`, …) vengono rifiutati,

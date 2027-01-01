@@ -7,7 +7,7 @@ import (
 // hub fans a snapshot out to every connected client.
 //
 // A monitoring page must never be able to block the agent, so publishing to a
-// slow or dead client is dropped rather than waited for. Losing one update is
+// slow or dead client drops updates rather than waiting. Losing one update is
 // harmless because every message is a complete snapshot: the next one is
 // self-correcting, and a client that misses several still converges.
 type hub struct {
@@ -45,8 +45,9 @@ func (h *hub) subscribe() (<-chan Snapshot, func()) {
 	}
 }
 
-// publish delivers a snapshot to every subscriber, dropping it for any that is
-// not keeping up.
+// publish delivers a snapshot to every subscriber without ever waiting for one.
+// A subscriber that is not keeping up loses the oldest update it has queued, so
+// that what it reads last is always the current state.
 func (h *hub) publish(snap Snapshot) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -54,11 +55,16 @@ func (h *hub) publish(snap Snapshot) {
 	for _, ch := range h.subscribers {
 		select {
 		case ch <- snap:
+			continue
 		default:
-			// The client is behind. Dropping is the right call: a monitoring
-			// page that lags is fine, an agent that blocks on a browser is not.
-			// The subscription stays open and will receive the next update.
 		}
+		// Full. The lock makes this the only sender, so once an element is taken
+		// out (here or by the client) there is room.
+		select {
+		case <-ch:
+		default:
+		}
+		ch <- snap
 	}
 }
 

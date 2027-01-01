@@ -755,3 +755,39 @@ func TestEntriesKnowWhichSideTheirAddressIsOn(t *testing.T) {
 		}
 	}
 }
+
+// A container is always reachable under its own name. An older container that
+// merely has that name as an alias, or as the sanitised form of its own, must
+// not take it.
+func TestOwnNameBeatsAnOlderAlias(t *testing.T) {
+	t.Parallel()
+
+	older := time.Unix(1600000000, 0).UTC()
+	alias := container("old-alias", "stack-web-1", func(c *dockerclient.Container) {
+		c.Created = older
+		c.Networks[0].Aliases = []string{"web"}
+	})
+	sanitised := container("old-sanitised", "a_b", func(c *dockerclient.Container) { c.Created = older })
+	web := container("new-web", "web")
+	dashes := container("new-dashes", "a--b")
+
+	res := New(testConfig(t, config.TargetModeBoth)).
+		Reconcile([]dockerclient.Container{alias, sanitised, web, dashes})
+
+	owner := map[string]string{}
+	for _, e := range res.Entries {
+		for _, n := range e.Names {
+			owner[n] = e.ContainerID
+		}
+	}
+	for name, want := range map[string]string{
+		"web.docker.local":         "new-web",
+		"a--b.docker.local":        "new-dashes",
+		"a_b.docker.local":         "old-sanitised",
+		"stack-web-1.docker.local": "old-alias",
+	} {
+		if owner[name] != want {
+			t.Errorf("%s belongs to %q, want %q", name, owner[name], want)
+		}
+	}
+}

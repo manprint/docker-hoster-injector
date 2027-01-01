@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/events"
 	"github.com/moby/moby/client"
@@ -118,19 +119,19 @@ type Port struct {
 // treating either as one would publish an address that cannot work.
 func (p Port) Published() bool { return p.HostPort > 0 }
 
-// Event is a container lifecycle event, reduced to the fields the agent uses.
+// Event is a container or network event, reduced to the fields the agent uses.
 //
 // Docker's own event type is not exposed past this package, so that the rest
 // of the agent never depends on the Engine API's shape.
 type Event struct {
-	// Type is the object class, always "container" for this stream.
+	// Type is the object class, "container" or "network".
 	Type string
 	// Action is what happened, for example "start", "die" or "destroy".
 	Action string
-	// ContainerID is the ID from the event actor.
-	ContainerID string
-	// ContainerName is the name attribute, when the daemon provides it.
-	ContainerName string
+	// ID identifies the container or network the event is about.
+	ID string
+	// Name is its name, when the daemon provides it.
+	Name string
 }
 
 // API is the surface the agent needs from Docker. It is defined here, in the
@@ -153,6 +154,12 @@ type API interface {
 type Client struct {
 	api client.APIClient
 	log *slog.Logger
+
+	// aliases holds the last aliases read for each running container, by
+	// network. They stand in when an inspection fails, so that a momentary
+	// error does not take names out of the hosts file.
+	mu      sync.Mutex
+	aliases map[string]map[string][]string
 }
 
 // Compile-time proof that the real client satisfies the interface, so a
@@ -178,7 +185,10 @@ func New(ctx context.Context, opts Options) (*Client, error) {
 	// Version negotiation is the client's default: one binary works against
 	// Docker 19.03 through 29 and beyond because the client downgrades to whatever
 	// the daemon supports. It is switched off only by pinning a version below.
-	var apiOpts []client.Opt
+	//
+	// DOCKER_CERT_PATH and DOCKER_TLS_VERIFY are honoured, for a daemon reached
+	// over TLS. That option replaces the transport, so it has to come first.
+	apiOpts := []client.Opt{client.WithTLSClientConfigFromEnv()}
 	switch {
 	case opts.Host != "":
 		apiOpts = append(apiOpts, client.WithHost(opts.Host))
@@ -258,6 +268,7 @@ func (c *Client) Info(ctx context.Context) (EngineInfo, error) {
 // containers still costs a bounded number of concurrent round trips rather
 // than a serial chain.
 func (c *Client) ListRunning(ctx context.Context) ([]Container, error) {
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 
@@ -274,18 +285,38 @@ func (c *Client) ListRunning(ctx context.Context) ([]Container, error) {
 		out[i] = convert(item)
 	}
 
-	c.fillAliases(ctx, out)
-	return out, nil
+	gone := c.fillAliases(ctx, out)
+	if err := parent.Err(); err != nil {
+		// Cancelled half way through: the list is incomplete and nobody wants
+		// it any more.
+		return nil, fmt.Errorf("inspect containers: %w", err)
+	}
+	running := out[:0]
+	for i := range out {
+		if !gone[i] {
+			running = append(running, out[i])
+		}
+	}
+	return running, nil
 }
 
 // fillAliases populates each container's network aliases via inspect.
 //
 // Aliases are attached to the network they belong to: an alias set on one
 // network says nothing about the others.
-func (c *Client) fillAliases(ctx context.Context, containers []Container) {
+//
+// It reports, for each container, whether it ceased to exist since it was
+// listed.
+func (c *Client) fillAliases(ctx context.Context, containers []Container) (gone []bool) {
+	gone = make([]bool, len(containers))
 	if len(containers) == 0 {
-		return
+		return gone
 	}
+
+	c.mu.Lock()
+	previous := c.aliases
+	c.mu.Unlock()
+	found := make([]map[string][]string, len(containers))
 
 	workers := len(containers)
 	if workers > maxInspectConcurrency {
@@ -299,24 +330,26 @@ func (c *Client) fillAliases(ctx context.Context, containers []Container) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				return
-			}
+			// Once ctx is done the calls fail at once, so waiting for a slot
+			// needs no way out of its own.
+			sem <- struct{}{}
+			defer func() { <-sem }()
 
 			byNetwork, err := c.aliasesOf(ctx, containers[i].ID)
-			if err != nil {
-				// Not fatal: the container is still published under its own
-				// name, only the aliases are missing. Losing an alias is a
-				// smaller problem than losing the record entirely, but it is
-				// worth a warning because the symptom (a missing Compose
-				// service name) is otherwise hard to explain.
-				c.log.Warn("could not read the network aliases",
-					"container", shortID(containers[i].ID), "error", err)
+			if errdefs.IsNotFound(err) {
+				gone[i] = true
 				return
 			}
+			if err != nil {
+				// Not fatal: the container is still published under its own
+				// name, with the aliases it had the last time they could be
+				// read. It is worth a warning because the symptom (a missing
+				// Compose service name) is otherwise hard to explain.
+				c.log.Warn("could not read the network aliases",
+					"container", shortID(containers[i].ID), "error", err)
+				byNetwork = previous[containers[i].ID]
+			}
+			found[i] = byNetwork
 			for j := range containers[i].Networks {
 				if names, ok := byNetwork[containers[i].Networks[j].Name]; ok {
 					containers[i].Networks[j].Aliases = names
@@ -326,6 +359,18 @@ func (c *Client) fillAliases(ctx context.Context, containers []Container) {
 	}
 
 	wg.Wait()
+
+	// Rebuilt every time, so it only ever holds the running containers.
+	current := make(map[string]map[string][]string, len(containers))
+	for i := range containers {
+		if found[i] != nil {
+			current[containers[i].ID] = found[i]
+		}
+	}
+	c.mu.Lock()
+	c.aliases = current
+	c.mu.Unlock()
+	return gone
 }
 
 // aliasesOf returns, for each network endpoint of a container, the union of its
@@ -382,13 +427,15 @@ func shortID(id string) string {
 	return id
 }
 
-// Events streams container lifecycle events.
+// Events streams container lifecycle events, and network events because that is
+// where Docker reports a container being attached to or detached from a network.
 //
 // Docker's channels are translated into the agent's own Event type here, so
 // that no other package needs to import the Engine API.
 func (c *Client) Events(ctx context.Context) (<-chan Event, <-chan error, error) {
 	res := c.api.Events(ctx, client.EventsListOptions{
-		Filters: make(client.Filters).Add("type", string(events.ContainerEventType)),
+		Filters: make(client.Filters).
+			Add("type", string(events.ContainerEventType), string(events.NetworkEventType)),
 	})
 	if res.Err == nil || res.Messages == nil {
 		return nil, nil, errors.New("the Docker daemon returned no event stream")
@@ -418,10 +465,10 @@ func (c *Client) Events(ctx context.Context) (<-chan Event, <-chan error, error)
 				}
 				select {
 				case out <- Event{
-					Type:          string(msg.Type),
-					Action:        string(msg.Action),
-					ContainerID:   msg.Actor.ID,
-					ContainerName: msg.Actor.Attributes["name"],
+					Type:   string(msg.Type),
+					Action: string(msg.Action),
+					ID:     msg.Actor.ID,
+					Name:   msg.Actor.Attributes["name"],
 				}:
 				case <-ctx.Done():
 					// The consumer stopped reading. Abandon the stream instead

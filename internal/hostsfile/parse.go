@@ -89,6 +89,9 @@ func Parse(r io.Reader) (*File, error) {
 
 	f := &File{}
 	inBlock := false
+	// unterminated collects the content of blocks that were opened and never
+	// closed.
+	var unterminated []Line
 
 	// Lines are split on '\n' only. A '\r' stays in the line, so that a file
 	// with CRLF endings is written back with CRLF endings and the operator's
@@ -106,6 +109,13 @@ func Parse(r io.Reader) (*File, error) {
 
 		switch {
 		case trimmed == BeginMarker:
+			if inBlock {
+				// The previous block was never closed, so what it holds may
+				// include the operator's lines.
+				unterminated = append(unterminated, f.Orphans...)
+				f.BlockTruncated = true
+			}
+			f.Orphans = nil
 			inBlock = true
 			f.HadBlock = true
 			continue
@@ -132,9 +142,9 @@ func Parse(r io.Reader) (*File, error) {
 
 	if inBlock {
 		f.BlockTruncated = true
-	} else {
-		f.Orphans = nil
+		unterminated = append(unterminated, f.Orphans...)
 	}
+	f.Orphans = unterminated
 	return f, nil
 }
 

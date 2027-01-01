@@ -1,0 +1,8 @@
+# Only what the Go build needs: everything else would invalidate its cache, and
+# local state has no business in a build context.
+*
+!go.mod
+!go.sum
+!cmd
+!internal
+**/*_test.go

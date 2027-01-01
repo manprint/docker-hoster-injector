@@ -405,3 +405,30 @@ func TestWatcherBacksOffWhenStreamsKeepFailing(t *testing.T) {
 		t.Errorf("the stream was opened %d times in 700ms, want the backoff to limit it to a few", n)
 	}
 }
+
+// "docker network connect" changes the addresses of a running container, and
+// Docker reports it as a network event, not as a container one.
+func TestWatcherTriggersOnNetworkAttachment(t *testing.T) {
+	t.Parallel()
+
+	api := &fakeAPI{events: func(int) (<-chan dockerclient.Event, <-chan error, error) {
+		ev := make(chan dockerclient.Event, 8)
+		errs := make(chan error)
+		for _, action := range []string{"create", "connect", "disconnect", "destroy"} {
+			ev <- dockerclient.Event{Type: "network", Action: action}
+		}
+		return ev, errs, nil
+	}}
+
+	got := collectTriggers(t, api, Options{}, 250*time.Millisecond)
+
+	count := 0
+	for _, tr := range got {
+		if tr == TriggerEvent {
+			count++
+		}
+	}
+	if count != 2 {
+		t.Errorf("got %d event triggers, want 2 (connect and disconnect): %v", count, got)
+	}
+}

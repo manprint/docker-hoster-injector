@@ -90,7 +90,9 @@ const waitTimeout = 60 * time.Second
 const (
 	portNginx  = 80
 	portPython = 8000
-	portBusy   = 8080
+	// Not 8080: the name resolves to the host first, and on a development machine
+	// something else often listens there.
+	portBusy = 18088
 )
 
 // pollInterval is how often the convergence checks re-read the state.

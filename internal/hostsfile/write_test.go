@@ -1,6 +1,7 @@
 package hostsfile
 
 import (
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/manprint/docker-hoster-injector/internal/config"
 )
@@ -1260,5 +1262,121 @@ func TestRepairRightAfterAdoptDoesNothing(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(path); string(got) != damaged {
 		t.Errorf("the file changed:\n%s", got)
+	}
+}
+
+// A hosts file that is a symlink to somewhere this process cannot see (an
+// absolute link, seen through a directory mount) is not an empty file. Treating
+// it as one would replace the host's file with nothing but our block.
+func TestDanglingSymlinkIsRefused(t *testing.T) {
+	t.Parallel()
+
+	for _, mode := range modes {
+		t.Run(string(mode), func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "hosts")
+			if err := os.Symlink("/nonexistent/static/hosts", path); err != nil {
+				t.Fatal(err)
+			}
+			w, err := NewWriter(path, mode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Adopt(); err == nil {
+				t.Error("Adopt accepted a dangling symlink")
+			}
+			if _, err := w.Apply(entriesFor("web.docker.local")); err == nil {
+				t.Error("Apply accepted a dangling symlink")
+			}
+			if target, err := os.Readlink(path); err != nil || target != "/nonexistent/static/hosts" {
+				t.Errorf("the symlink was replaced: %q, %v", target, err)
+			}
+		})
+	}
+}
+
+// The temporary file lives next to the target of the link, so that is where a
+// leftover one has to be looked for.
+func TestCleanStaleFollowsTheSymlink(t *testing.T) {
+	t.Parallel()
+
+	real, link := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(real, "hosts"), []byte(userHosts), DefaultPerm); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(real, "hosts"), filepath.Join(link, "hosts")); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(real, TempPrefix+"123")
+	if err := os.WriteFile(stale, nil, DefaultPerm); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(stale, old, old); err != nil {
+		t.Fatal(err)
+	}
+	w, err := NewWriter(filepath.Join(link, "hosts"), config.MountModeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := w.CleanStale(); err != nil || n != 1 {
+		t.Errorf("CleanStale = %d, %v, want 1 removed", n, err)
+	}
+}
+
+// An unterminated block followed by a complete one: what the operator wrote
+// between the two is theirs, as in any other unterminated block.
+func TestLinesBeforeASecondBlockSurvive(t *testing.T) {
+	t.Parallel()
+
+	for _, mode := range modes {
+		t.Run(string(mode), func(t *testing.T) {
+			t.Parallel()
+			w, path := newWriter(t, mode)
+			w.SetOwnedSuffix("docker.local")
+			content := userHosts + BeginMarker + "\n127.0.0.1 old.docker.local\n192.168.1.99 mine.home\n" +
+				BeginMarker + "\n127.0.0.1 web.docker.local\n" + EndMarker + "\n"
+			if err := os.WriteFile(path, []byte(content), DefaultPerm); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Clear(); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := read(t, path), userHosts+"192.168.1.99 mine.home\n"; got != want {
+				t.Errorf("file = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// When the file shrinks it is cut before it is rewritten. A crash between the
+// two must leave whole lines: half a record of ours ("127.0.0.1 web.dock") no
+// longer carries our suffix, and would be kept as the operator's for good.
+func TestShrinkingCutsAtALineBoundary(t *testing.T) {
+	t.Parallel()
+
+	old := []byte(userHosts + BeginMarker + "\n127.0.0.1 a.docker.local\n127.0.0.2 b.docker.local\n" + EndMarker + "\n")
+	for n := 0; n < len(old); n++ {
+		cut := shrinkTo(old, n)
+		if cut > n {
+			t.Fatalf("shrinkTo(%d) = %d, larger than the new content", n, cut)
+		}
+		if cut > 0 && old[cut-1] != '\n' {
+			t.Fatalf("shrinkTo(%d) = %d cuts through a line: %q", n, cut, old[:cut])
+		}
+	}
+}
+
+// The file changed after it was read and before it was locked: the write must
+// not go ahead with the stale content.
+func TestInPlaceWriteDetectsAConcurrentChange(t *testing.T) {
+	t.Parallel()
+
+	w, path := newWriter(t, config.MountModeFile)
+	if err := w.writeInPlace([]byte("new\n"), []byte("what was read earlier\n")); !errors.Is(err, errFileChanged) {
+		t.Fatalf("err = %v, want errFileChanged", err)
+	}
+	if got := read(t, path); got != userHosts {
+		t.Errorf("the file was written anyway: %q", got)
 	}
 }
